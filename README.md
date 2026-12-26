@@ -40,7 +40,6 @@ A terminal-based PDF, EPUB, DOCX, HTML, PNG, and JPEG viewer with fuzzy file sea
 | `T` | Table of contents overlay (fuzzy search, Enter jumps) |
 | `Ctrl+Click` | Follow links, references, citations, and URLs |
 | `Cmd+Left` / `Cmd+Right` | Move backward or forward through jump history |
-| `b` | Back to file picker |
 | `/` | Search in document |
 | `n` | Next search result |
 | `N` | Previous search result |

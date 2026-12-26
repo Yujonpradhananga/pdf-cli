@@ -96,7 +96,8 @@ func (d *DocumentViewer) refreshCellSize() {
 	d.lastTermRows = 0
 }
 
-// detectCellSize detects cell size - call before entering raw mode
+// detectCellSize detects cell size. The Kitty query needs the stdin reader
+// running (see getKittyCellSize).
 func (d *DocumentViewer) detectCellSize() (float64, float64) {
 	// Check for environment variable override first (most reliable for multi-resolution)
 	// Format: DOCVIEWER_CELL_SIZE=WxH (e.g., "12x26")
@@ -179,55 +180,27 @@ func (d *DocumentViewer) getTerminalPixelSize() (int, int) {
 	return 0, 0
 }
 
-// getKittyCellSize queries Kitty for actual cell size using escape sequence
-// Uses /dev/tty directly for reliable TTY access
+// getKittyCellSize queries Kitty for actual cell size using escape sequence.
+// The reply comes back through the stdin reader, which readSingleChar hands
+// over on d.cellReply; with no reader running (cellReply nil) it does not ask.
 func (d *DocumentViewer) getKittyCellSize() (float64, float64) {
-	if d.detectTerminalType() != "kitty" {
+	if d.detectTerminalType() != "kitty" || d.cellReply == nil {
 		return 0, 0
 	}
 
-	// Open /dev/tty directly for reliable TTY access
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return 0, 0
+	// Drop a reply that arrived after an earlier query stopped waiting for it.
+	select {
+	case <-d.cellReply:
+	default:
 	}
-	defer tty.Close()
-
-	// Save terminal state and set raw mode for reading response
-	fd := int(tty.Fd())
-	oldState, err := term.MakeRaw(fd)
-	if err != nil {
-		return 0, 0
-	}
-	defer term.Restore(fd, oldState)
 
 	// Query cell size: CSI 16 t -> CSI 6 ; height ; width t
-	tty.WriteString("\x1b[16t")
-	tty.Sync()
-
-	// Read response with timeout
-	resultChan := make(chan string, 1)
-	go func() {
-		buf := make([]byte, 32)
-		n, _ := tty.Read(buf)
-		if n > 0 {
-			resultChan <- string(buf[:n])
-		} else {
-			resultChan <- ""
-		}
-	}()
+	os.Stdout.WriteString("\x1b[16t")
 
 	select {
-	case response := <-resultChan:
-		if response == "" {
-			return 0, 0
-		}
-		// Parse response: ESC [ 6 ; height ; width t
-		var cellHeight, cellWidth int
-		if _, err := fmt.Sscanf(response, "\x1b[6;%d;%dt", &cellHeight, &cellWidth); err == nil {
-			if cellWidth > 0 && cellHeight > 0 {
-				return float64(cellWidth), float64(cellHeight)
-			}
+	case hw := <-d.cellReply:
+		if cellHeight, cellWidth := hw[0], hw[1]; cellWidth > 0 && cellHeight > 0 {
+			return float64(cellWidth), float64(cellHeight)
 		}
 	case <-time.After(100 * time.Millisecond):
 		// Timeout - terminal didn't respond
@@ -384,14 +357,61 @@ func firstIntField(s string) int {
 	return n
 }
 
+// read fills the one-byte p with the next input byte: pushed-back bytes
+// first, then stdin. Returns the count read, 0 at end of input.
+func (d *DocumentViewer) read(p []byte) int {
+	if len(d.unread) > 0 {
+		p[0] = d.unread[0]
+		d.unread = d.unread[1:]
+		return 1
+	}
+	n, _ := os.Stdin.Read(p)
+	return n
+}
+
+// pushBack returns bs to the front of the input, to be read again in order.
+func (d *DocumentViewer) pushBack(bs ...byte) {
+	d.unread = append(append([]byte(nil), bs...), d.unread...)
+}
+
+// readKittyReply consumes a kitty graphics reply whose "ESC _ G" introducer
+// has been read, through its ST terminator (ESC \), and returns the text in
+// between, e.g. "i=31;OK". An ESC that does not start ST cuts the reply short
+// and is pushed back with the byte after it, so a key that follows decodes
+// normally.
+func (d *DocumentViewer) readKittyReply() (string, bool) {
+	var body []byte
+	b := make([]byte, 1)
+	for {
+		if d.read(b) != 1 {
+			return "", false
+		}
+		if b[0] != 27 {
+			if len(body) < 512 {
+				body = append(body, b[0])
+			}
+			continue
+		}
+		if d.read(b) != 1 {
+			return "", false
+		}
+		if b[0] == '\\' {
+			return string(body), true
+		}
+		d.pushBack(27, b[0])
+		return "", false
+	}
+}
+
 func (d *DocumentViewer) readSingleChar() byte {
 	buf := make([]byte, 1)
 	b := make([]byte, 1)
 	// Loop: mouse reports that carry no action (plain clicks, wheel, releases)
 	// are consumed here and must not surface at all — even a synthetic 0 byte
 	// would trigger a redraw per event, and a wheel gesture emits dozens.
+	// Replies to terminal queries are consumed the same way.
 	for {
-		n, _ := os.Stdin.Read(buf)
+		n := d.read(buf)
 		if n == 0 {
 			return 0
 		}
@@ -418,9 +438,42 @@ func (d *DocumentViewer) readSingleChar() byte {
 			return buf[0]
 		}
 
-		n, _ = os.Stdin.Read(b)
+		n = d.read(b)
 		if n != 1 {
 			return 27 // bare ESC
+		}
+		if b[0] == 27 {
+			// A bare ESC, then another sequence: an arrow key, or a query
+			// reply. Its ESC must start the next decode, or the rest of it
+			// runs as commands ('[' crops). Anything else after the second
+			// ESC decodes on its own, as when both ESCs were one key.
+			if n = d.read(b); n == 1 {
+				if b[0] == '[' || b[0] == 'O' || b[0] == '_' {
+					d.pushBack(27, b[0])
+				} else {
+					d.pushBack(b[0])
+				}
+			}
+			return 27
+		}
+		if b[0] == '_' {
+			// APC: the kitty graphics reply ESC _ G ... ESC \ (see
+			// probeKittyFileXfer). Consumed whole: its text must not run as
+			// commands.
+			if n = d.read(b); n != 1 {
+				return 27
+			}
+			if b[0] != 'G' {
+				d.pushBack(b[0])
+				return 27
+			}
+			if body, ok := d.readKittyReply(); ok {
+				select {
+				case d.apcReply <- body:
+				default:
+				}
+			}
+			continue
 		}
 		if b[0] != '[' && b[0] != 'O' {
 			return 27 // ESC + something else; don't leak it as a crop/dark command
@@ -430,7 +483,7 @@ func (d *DocumentViewer) readSingleChar() byte {
 		var params []byte
 		var final byte
 		for i := 0; i < 32; i++ {
-			if n, _ = os.Stdin.Read(b); n != 1 {
+			if n = d.read(b); n != 1 {
 				break
 			}
 			if b[0] >= 0x40 && b[0] <= 0x7E { // final byte
@@ -541,9 +594,17 @@ func (d *DocumentViewer) readSingleChar() byte {
 				// payload bytes follow the final 'M'; consume them so they can't
 				// leak into the input stream as commands.
 				for i := 0; i < 3; i++ {
-					if n, _ = os.Stdin.Read(b); n != 1 {
+					if n = d.read(b); n != 1 {
 						break
 					}
+				}
+				continue
+			}
+		case 't': // reply to the cell-size query: CSI 6 ; height ; width t
+			if f := strings.Split(string(params), ";"); len(f) == 3 && f[0] == "6" {
+				select {
+				case d.cellReply <- [2]int{firstIntField(f[1]), firstIntField(f[2])}:
+				default:
 				}
 				continue
 			}

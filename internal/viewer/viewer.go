@@ -93,6 +93,18 @@ type DocumentViewer struct {
 	mouseCol int
 	mouseRow int
 
+	// Replies to terminal queries. Once Run starts the stdin reader, it is the
+	// only reader of the terminal: a query's reply arrives in the same stream
+	// as the keystrokes, and a second reader would split the reply and the
+	// next keypress between the two. readSingleChar recognizes the replies and
+	// hands them over here; nil (no query sent) until Run makes them.
+	cellReply chan [2]int // CSI 16 t answer: cell height, width in pixels
+	apcReply  chan string // kitty graphics answer: the text between "ESC _ G" and ST
+
+	// unread holds input bytes readSingleChar looked ahead at and must decode
+	// again, oldest first. Reader goroutine only.
+	unread []byte
+
 	// Forward-sync marker (\lv in vim): a control-file jump that carries a
 	// synctex point (see parseSyncCommand) draws a margin marker at the
 	// mapped row. It persists across redraws (reload, zoom, crop) while the
@@ -516,13 +528,6 @@ func (d *DocumentViewer) Run() bool {
 	defer d.cleanup()
 	defer d.saveConfig()
 
-	// Cache cell size before entering raw mode (for Kitty query)
-	d.cellWidth, d.cellHeight = d.detectCellSize()
-
-	// Decide the kitty graphics transfer mode (t=f vs chunked direct) once, before
-	// the stdin-reading goroutine starts — the probe reads a reply from the tty.
-	d.probeKittyTransferMode()
-
 	oldState, err := d.setRawMode()
 	if err != nil {
 		fmt.Printf("Error setting raw mode: %v\n", err)
@@ -584,8 +589,6 @@ func (d *DocumentViewer) Run() bool {
 
 	d.currentPage = 0
 
-	// Channel for input from goroutine
-	inputChan := make(chan byte, 1)
 	stopChan := make(chan struct{})
 	defer close(stopChan)
 
@@ -623,17 +626,14 @@ func (d *DocumentViewer) Run() bool {
 	d.startControlServer(stopChan)
 	defer d.cleanupControlServer()
 
-	// Input reader goroutine
-	go func() {
-		for {
-			char := d.readSingleChar()
-			select {
-			case <-stopChan:
-				return
-			case inputChan <- char:
-			}
-		}
-	}()
+	inputChan := d.startInputReader(stopChan)
+
+	// The terminal queries come after the reader starts, because their replies
+	// arrive through it. getTerminalCellSize also records the terminal size, so
+	// the first render does not query again. The transfer mode (t=f vs chunked
+	// direct) is decided once, before anything is drawn.
+	d.getTerminalCellSize()
+	d.probeKittyTransferMode()
 
 	// Ticker for file change checking
 	ticker := time.NewTicker(500 * time.Millisecond)
@@ -726,6 +726,43 @@ func (d *DocumentViewer) Run() bool {
 			d.displayCurrentPage()
 		}
 	}
+}
+
+// inputQueue is how many decoded keys can wait for the main loop. A query
+// reply that arrives behind typed-ahead keys is read only once the reader has
+// handed those keys over, and the main goroutine takes no keys while it waits
+// for the reply, so held or typed-ahead keys must not fill the queue.
+const inputQueue = 256
+
+// startInputReader starts the goroutine that reads and decodes stdin; from
+// then on it is the only reader of the terminal. It also makes the channels on
+// which readSingleChar hands over query replies. Decoded keys arrive on the
+// returned channel, which is closed when the goroutine exits after stopChan
+// closes.
+func (d *DocumentViewer) startInputReader(stopChan <-chan struct{}) <-chan byte {
+	inputChan := make(chan byte, inputQueue)
+	d.cellReply = make(chan [2]int, 1)
+	d.apcReply = make(chan string, 1)
+	go func() {
+		defer close(inputChan)
+		for {
+			char := d.readSingleChar()
+			// Once Run has returned, exit rather than let the select below
+			// pick the free queue: nothing drains it, and each loop would take
+			// another key meant for whatever reads stdin next.
+			select {
+			case <-stopChan:
+				return
+			default:
+			}
+			select {
+			case <-stopChan:
+				return
+			case inputChan <- char:
+			}
+		}
+	}()
+	return inputChan
 }
 
 // startReloadRender warms the render cache for the current page in the
@@ -1193,9 +1230,6 @@ func pdfLooksComplete(path string) bool {
 func (d *DocumentViewer) handleInput(c byte) int {
 	switch c {
 	case 'q':
-		return 1
-	case 'b':
-		d.wantBack = true
 		return 1
 	case 'j', ' ', keyArrowNext:
 		if d.dualPageMode == "half" {

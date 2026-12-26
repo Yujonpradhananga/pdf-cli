@@ -722,7 +722,6 @@ func (d *DocumentViewer) showHelp(inputChan <-chan byte) {
 	p("  g                   - Go to specific page")
 	p("  T                   - Table of contents (fuzzy search, Enter jumps)")
 	p("  Ctrl+I / Ctrl+O     - Back / forward through jump history")
-	p("  b                   - Back to file list")
 	p("")
 	p("Search:")
 	p("  /                   - Search text in document")

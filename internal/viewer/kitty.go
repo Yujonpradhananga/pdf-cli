@@ -27,8 +27,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/term"
 )
 
 // kittyImageID is a process-wide counter for kitty graphics image ids, seeded
@@ -49,9 +47,9 @@ var (
 )
 
 // probeKittyTransferMode decides, once per process, how to ship pages to a
-// kitty-protocol terminal. Must run before the stdin-reading goroutine starts,
-// because the probe reads a query response from the tty. DOCVIEWER_KITTY_XFER
-// (file|direct) overrides the probe.
+// kitty-protocol terminal. Must run after the stdin-reading goroutine starts,
+// because the query's reply arrives through it (see readSingleChar).
+// DOCVIEWER_KITTY_XFER (file|direct) overrides the probe.
 func (d *DocumentViewer) probeKittyTransferMode() {
 	kittyXferOnce.Do(func() {
 		switch os.Getenv("DOCVIEWER_KITTY_XFER") {
@@ -64,17 +62,21 @@ func (d *DocumentViewer) probeKittyTransferMode() {
 		if d.detectTerminalType() != "kitty" {
 			return
 		}
-		if probeKittyFileXfer(d.tempDir) {
+		if probeKittyFileXfer(d.tempDir, d.apcReply) {
 			kittyXferMode = kittyXferFile
 		}
 	})
 }
 
 // probeKittyFileXfer asks the terminal whether it accepts t=f file transmission
-// by sending an a=q query for a tiny probe PNG and reading the ;OK response.
+// by sending an a=q query for a tiny probe PNG and waiting for the ;OK response
+// on replies, where readSingleChar delivers kitty graphics replies.
 // ghostty/agterm support t=f, but this keeps us safe on terminals that don't
 // (the query is defined to not display or retain anything).
-func probeKittyFileXfer(tempDir string) bool {
+func probeKittyFileXfer(tempDir string, replies <-chan string) bool {
+	if replies == nil {
+		return false
+	}
 	if err := os.MkdirAll(tempDir, 0o755); err != nil {
 		return false
 	}
@@ -91,51 +93,37 @@ func probeKittyFileXfer(tempDir string) bool {
 		return false
 	}
 
-	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return false
-	}
-	defer tty.Close()
-
-	fd := int(tty.Fd())
-	oldState, err := term.MakeRaw(fd)
-	if err != nil {
-		return false
-	}
-	defer term.Restore(fd, oldState)
-
 	id := nextKittyImageID()
-	fmt.Fprintf(tty, "\x1b_Ga=q,f=100,t=f,i=%d;%s\x1b\\",
+	fmt.Fprintf(os.Stdout, "\x1b_Ga=q,f=100,t=f,i=%d;%s\x1b\\",
 		id, base64.StdEncoding.EncodeToString([]byte(absPath)))
 
 	// Success response: ESC _ G i=<id> ; OK ESC \  — anything else (error
-	// message, no reply) means we stay on direct transmission.
-	resultChan := make(chan string, 1)
-	go func() {
-		var acc []byte
-		buf := make([]byte, 256)
-		for {
-			n, rerr := tty.Read(buf)
-			if n > 0 {
-				acc = append(acc, buf[:n]...)
-				if bytes.Contains(acc, []byte("\x1b\\")) {
-					resultChan <- string(acc)
-					return
-				}
+	// message, no reply) means we stay on direct transmission. Replies to
+	// other images are skipped.
+	timeout := time.After(300 * time.Millisecond)
+	for {
+		select {
+		case body := <-replies:
+			if ok, mine := kittyReplyOK(body, id); mine {
+				return ok
 			}
-			if rerr != nil {
-				resultChan <- string(acc)
-				return
-			}
+		case <-timeout:
+			return false
 		}
-	}()
-
-	select {
-	case resp := <-resultChan:
-		return strings.Contains(resp, ";OK")
-	case <-time.After(300 * time.Millisecond):
-		return false
 	}
+}
+
+// kittyReplyOK parses a kitty graphics reply body ("i=31;OK", without the
+// ESC _ G introducer and ST) and reports whether it answers image id and,
+// if so, whether it says OK.
+func kittyReplyOK(body string, id uint32) (ok, mine bool) {
+	keys, msg, _ := strings.Cut(body, ";")
+	for _, kv := range strings.Split(keys, ",") {
+		if kv == fmt.Sprintf("i=%d", id) {
+			return msg == "OK", true
+		}
+	}
+	return false, false
 }
 
 // kittyDeleteImage removes an image and its placements by id.

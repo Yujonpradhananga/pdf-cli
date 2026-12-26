@@ -3,6 +3,7 @@ package viewer
 import (
 	"os"
 	"testing"
+	"time"
 )
 
 // feedKey writes raw input bytes to a pipe standing in for the terminal and
@@ -177,5 +178,136 @@ func TestHistoryKeys(t *testing.T) {
 				t.Errorf("readSingleChar(%q) = %#x, want %#x", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+// decodeKeys feeds in to readSingleChar through a pipe and returns the first
+// n keys it decodes.
+func decodeKeys(t *testing.T, d *DocumentViewer, in string, n int) []byte {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	defer r.Close()
+	if _, err := w.WriteString(in); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	w.Close()
+
+	saved := os.Stdin
+	os.Stdin = r
+	defer func() { os.Stdin = saved }()
+
+	var keys []byte
+	for range n {
+		keys = append(keys, d.readSingleChar())
+	}
+	return keys
+}
+
+// Replies to the startup queries arrive in the keystroke stream. They must
+// reach the waiting query and never surface as keys, and the keypress after
+// a reply must decode intact. Before the stdin reader owned the replies, a
+// second reader took part of the cell-size reply, and the first key — or the
+// ESC of an arrow, leaking '[' as a crop — completed the leftover sequence.
+func TestTerminalRepliesAreNotKeys(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want []byte
+		cell [2]int // routed cell-size reply, zero if none
+		apc  string // routed kitty graphics reply, "" if none
+	}{
+		{"cell size reply then j", "\x1b[6;60;24tj", []byte{'j'}, [2]int{60, 24}, ""},
+		{"cell size reply then arrow", "\x1b[6;60;24t\x1b[B", []byte{keyArrowNext}, [2]int{60, 24}, ""},
+		{"kitty probe reply then j", "\x1b_Gi=31;OK\x1b\\j", []byte{'j'}, [2]int{}, "i=31;OK"},
+		{"kitty probe reply then arrow", "\x1b_Gi=31;OK\x1b\\\x1b[A", []byte{keyArrowPrev}, [2]int{}, "i=31;OK"},
+		{"both replies then j", "\x1b[6;60;24t\x1b_Gi=31;OK\x1b\\j", []byte{'j'}, [2]int{60, 24}, "i=31;OK"},
+		// ESC _ not followed by G is no reply: ESC, then the next key as typed.
+		{"esc underscore then j", "\x1b_j", []byte{27, 'j'}, [2]int{}, ""},
+		// A reply cut short by an ESC that is not ST: the key behind it survives.
+		{"truncated kitty reply then arrow", "\x1b_Gi=31\x1b[B", []byte{keyArrowNext}, [2]int{}, ""},
+		// A bare ESC must not take the ESC of the sequence after it.
+		{"bare esc then cell size reply then j", "\x1b\x1b[6;60;24tj", []byte{27, 'j'}, [2]int{60, 24}, ""},
+		{"bare esc then arrow", "\x1b\x1b[B", []byte{27, keyArrowNext}, [2]int{}, ""},
+		{"esc esc then j", "\x1b\x1bj", []byte{27, 'j'}, [2]int{}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &DocumentViewer{cellReply: make(chan [2]int, 1), apcReply: make(chan string, 1)}
+			got := decodeKeys(t, d, tc.in, len(tc.want))
+			if string(got) != string(tc.want) {
+				t.Errorf("keys = %q, want %q", got, tc.want)
+			}
+			var cell [2]int
+			select {
+			case cell = <-d.cellReply:
+			default:
+			}
+			if cell != tc.cell {
+				t.Errorf("cell reply = %v, want %v", cell, tc.cell)
+			}
+			var apc string
+			select {
+			case apc = <-d.apcReply:
+			default:
+			}
+			if apc != tc.apc {
+				t.Errorf("kitty reply = %q, want %q", apc, tc.apc)
+			}
+		})
+	}
+}
+
+// With no query channels (no reader running), replies are still swallowed.
+func TestTerminalRepliesWithoutQuery(t *testing.T) {
+	d := &DocumentViewer{}
+	got := decodeKeys(t, d, "\x1b[6;60;24t\x1b_Gi=31;OK\x1b\\j", 1)
+	if string(got) != "j" {
+		t.Errorf("keys = %q, want %q", got, "j")
+	}
+}
+
+// 'b' (back to the file picker) is unbound: leaving the viewer that way left
+// its stdin reader running, and it took the first key typed in the picker.
+func TestBDoesNotLeaveViewer(t *testing.T) {
+	d := &DocumentViewer{textPages: []int{0, 1}}
+	if action := d.handleInput('b'); action != 0 || d.wantBack {
+		t.Errorf("handleInput('b') = %d, wantBack %v; want 0, false", action, d.wantBack)
+	}
+}
+
+// After Run returns, the reader is still blocked in a read. It must exit with
+// the key that read brings in, and leave later input to the next reader of
+// stdin.
+func TestStoppedReaderTakesOneKey(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("pipe: %v", err)
+	}
+	defer r.Close()
+	saved := os.Stdin
+	os.Stdin = r
+	t.Cleanup(func() { os.Stdin = saved })
+
+	d := &DocumentViewer{}
+	stopChan := make(chan struct{})
+	inputChan := d.startInputReader(stopChan)
+	close(stopChan)
+	w.WriteString("ab")
+	w.Close() // end of input, so a reader that keeps going still stops
+	exited := time.After(2 * time.Second)
+	for open := true; open; {
+		select {
+		case _, open = <-inputChan:
+		case <-exited:
+			t.Fatal("reader still running after stop and end of input")
+		}
+	}
+
+	b := make([]byte, 1)
+	if n, _ := r.Read(b); n != 1 || b[0] != 'b' {
+		t.Errorf("next reader got %q, want %q", b[:n], "b")
 	}
 }
